@@ -35,12 +35,17 @@
 #include <stdarg.h>
 #include <stdint.h>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 #include <cjson/cJSON.h>
 
 // ==================== Internal Constants ====================
 
 #define LLMAPI_BUF_MAX            (100 * 1024 * 1024)
 #define LLMAPI_LINE_MAX           (64 * 1024)
+#define LLMAPI_STREAM_ERR_RAW_MAX (16 * 1024)
 #define LLMAPI_DEFAULT_MAX_TOKENS 4096
 #define LLMAPI_ANTHROPIC_VERSION  "2023-06-01"
 
@@ -100,6 +105,16 @@ static int llmBufGrow(LlmBuf* buf, size_t needed)
     return 0;
 }
 
+static int llmBufReserveAdd(LlmBuf* buf, size_t add)
+{
+    if (add > LLMAPI_BUF_MAX || buf->len > LLMAPI_BUF_MAX - add - 1)
+    {
+        return -1;
+    }
+
+    return llmBufGrow(buf, buf->len + add + 1);
+}
+
 static int llmBufAppend(LlmBuf* buf, const char* s)
 {
     if (s == NULL)
@@ -113,7 +128,7 @@ static int llmBufAppend(LlmBuf* buf, const char* s)
         return 0;
     }
 
-    if (llmBufGrow(buf, buf->len + slen + 1) != 0)
+    if (llmBufReserveAdd(buf, slen) != 0)
     {
         return -1;
     }
@@ -137,7 +152,7 @@ static int llmBufAppendFmt(LlmBuf* buf, const char* fmt, ...)
         return -1;
     }
 
-    if (llmBufGrow(buf, buf->len + (size_t)needed + 1) != 0)
+    if (llmBufReserveAdd(buf, (size_t)needed) != 0)
     {
         return -1;
     }
@@ -783,7 +798,10 @@ void llmapiMsgAddFile(LlmmapiMessage* msg, const char* filename,
         p.fileId = llmStrDup(dataUrlOrFileId);
     }
 
-    if (llmMessageAddPart(msg, &p) != 0)
+    if ((p.url == NULL && p.fileId == NULL) ||
+        (filename != NULL && p.filename == NULL) ||
+        (mimeType != NULL && p.mimeType == NULL) ||
+        llmMessageAddPart(msg, &p) != 0)
     {
         llmPartFree(&p);
     }
@@ -804,7 +822,9 @@ void llmapiMsgAddToolCall(LlmmapiMessage* msg, const char* toolCallId,
     p.toolName   = llmStrDup(toolName);
     p.text       = llmStrDup(argsJson ? argsJson : "{}");
 
-    if (llmMessageAddPart(msg, &p) != 0)
+    if (p.toolName == NULL || p.text == NULL ||
+        (toolCallId != NULL && p.toolCallId == NULL) ||
+        llmMessageAddPart(msg, &p) != 0)
     {
         llmPartFree(&p);
     }
@@ -824,7 +844,8 @@ void llmapiMsgAddToolResult(LlmmapiMessage* msg, const char* toolCallId,
     p.toolCallId = llmStrDup(toolCallId);
     p.text       = llmStrDup(content ? content : "");
 
-    if (llmMessageAddPart(msg, &p) != 0)
+    if (p.toolCallId == NULL || p.text == NULL ||
+        llmMessageAddPart(msg, &p) != 0)
     {
         llmPartFree(&p);
     }
@@ -894,8 +915,11 @@ void llmapiReqAddTool(LlmmapiReq* req, const char* name,
     tool.description    = llmStrDup(description);
     tool.parametersJson = llmStrDup(parametersJson);
 
-    if (tool.name == NULL)
+    if (tool.name == NULL ||
+        (description != NULL && tool.description == NULL) ||
+        (parametersJson != NULL && tool.parametersJson == NULL))
     {
+        free(tool.name);
         free(tool.description);
         free(tool.parametersJson);
         return;
@@ -992,6 +1016,20 @@ void llmapiReqSetExtra(LlmmapiReq* req, const char* key, const char* jsonValue)
     if (req == NULL || key == NULL || jsonValue == NULL)
     {
         return;
+    }
+
+    for (size_t i = 0; i < req->extraCount; i++)
+    {
+        if (strcmp(req->extraKeys[i], key) == 0)
+        {
+            char* copy = llmStrDup(jsonValue);
+            if (copy != NULL)
+            {
+                free(req->extraValues[i]);
+                req->extraValues[i] = copy;
+            }
+            return;
+        }
     }
 
     if (req->extraCount >= req->extraCap)
@@ -1091,7 +1129,8 @@ static int llmParseDataUrl(const char* url, char** mimeOut, const char** dataOut
     return 1;
 }
 
-// Append a parsed JSON value, falling back to a string when parsing fails.
+// Append or replace a parsed JSON value, falling back to a string when parsing
+// fails.
 static void llmAddJsonValue(cJSON* root, const char* key, const char* value)
 {
     cJSON* parsed = cJSON_Parse(value);
@@ -1102,7 +1141,14 @@ static void llmAddJsonValue(cJSON* root, const char* key, const char* value)
 
     if (parsed != NULL)
     {
-        cJSON_AddItemToObject(root, key, parsed);
+        if (cJSON_GetObjectItemCaseSensitive(root, key) != NULL)
+        {
+            cJSON_ReplaceItemInObjectCaseSensitive(root, key, parsed);
+        }
+        else
+        {
+            cJSON_AddItemToObject(root, key, parsed);
+        }
     }
 }
 
@@ -1135,11 +1181,100 @@ typedef struct
     long            inputTokens;
     long            outputTokens;
 
+    LlmBuf          errbuf;
     int             hadCitation;
     size_t serverToolCount;
     size_t serverToolIndex[LLMAPI_MAX_SERVER_TOOLS];
     char*  serverToolName[LLMAPI_MAX_SERVER_TOOLS];
 } LlmStreamSink;
+
+static void llmFormatErrorJson(LlmBuf* errbuf, const cJSON* error,
+                               const char* fallback)
+{
+    if (errbuf == NULL || errbuf->len > 0)
+    {
+        return;
+    }
+
+    if (error != NULL && cJSON_IsString(error) &&
+        error->valuestring != NULL && error->valuestring[0] != '\0')
+    {
+        llmBufAppend(errbuf, error->valuestring);
+        return;
+    }
+
+    const char* etype   = error ? llmJsonStr(error, "type") : NULL;
+    const char* code    = error ? llmJsonStr(error, "code") : NULL;
+    const char* message = error ? llmJsonStr(error, "message") : NULL;
+    const char* label   = etype ? etype : code;
+
+    if (label != NULL && message != NULL)
+    {
+        llmBufAppendFmt(errbuf, "%s: %s", label, message);
+    }
+    else if (message != NULL)
+    {
+        llmBufAppend(errbuf, message);
+    }
+    else if (label != NULL)
+    {
+        llmBufAppend(errbuf, label);
+    }
+    else if (fallback != NULL)
+    {
+        llmBufAppend(errbuf, fallback);
+    }
+}
+
+static void llmRespAddCitationArray(LlmmapiResp* out, cJSON* annotations)
+{
+    if (annotations == NULL || !cJSON_IsArray(annotations))
+    {
+        return;
+    }
+
+    cJSON* a = NULL;
+    cJSON_ArrayForEach(a, annotations)
+    {
+        const char* atype = llmJsonStr(a, "type");
+        if (atype == NULL || strcmp(atype, "url_citation") != 0)
+        {
+            continue;
+        }
+
+        const cJSON* src = cJSON_GetObjectItem(a, "url_citation");
+        if (src == NULL || !cJSON_IsObject(src))
+        {
+            src = a;
+        }
+
+        const char* url = llmJsonStr(src, "url");
+        if (url == NULL)
+        {
+            continue;
+        }
+
+        char* urlCopy = llmStrDup(url);
+        if (urlCopy == NULL)
+        {
+            continue;
+        }
+
+        LlmmapiCitation* c = llmRespAddCitation(out);
+        if (c == NULL)
+        {
+            free(urlCopy);
+            continue;
+        }
+
+        c->url        = urlCopy;
+        c->title      = llmStrDup(llmJsonStr(src, "title"));
+        c->startIndex = -1;
+        c->endIndex   = -1;
+        llmJsonLong(src, "start_index", &c->startIndex);
+        llmJsonLong(src, "end_index", &c->endIndex);
+    }
+}
 
 static void llmEmit(LlmStreamSink* sink, LlmmapiStreamType type,
                     const char* text, const char* toolCallId,
@@ -1198,7 +1333,13 @@ static void llmEmitCitationArray(cJSON* annotations, LlmStreamSink* sink)
             continue;
         }
 
-        const char* url = llmJsonStr(a, "url");
+        const cJSON* src = cJSON_GetObjectItem(a, "url_citation");
+        if (src == NULL || !cJSON_IsObject(src))
+        {
+            src = a;
+        }
+
+        const char* url = llmJsonStr(src, "url");
         if (url == NULL)
         {
             continue;
@@ -1207,11 +1348,11 @@ static void llmEmitCitationArray(cJSON* annotations, LlmStreamSink* sink)
         LlmmapiCitation c;
         memset(&c, 0, sizeof(c));
         c.url        = url;
-        c.title      = llmJsonStr(a, "title");
+        c.title      = llmJsonStr(src, "title");
         c.startIndex = -1;
         c.endIndex   = -1;
-        llmJsonLong(a, "start_index", &c.startIndex);
-        llmJsonLong(a, "end_index", &c.endIndex);
+        llmJsonLong(src, "start_index", &c.startIndex);
+        llmJsonLong(src, "end_index", &c.endIndex);
 
         llmEmitCitation(sink, &c);
     }
@@ -1225,8 +1366,14 @@ static void llmSinkRememberServerTool(LlmStreamSink* sink, size_t index,
         return;
     }
 
+    char* copy = llmStrDup(name ? name : "");
+    if (copy == NULL)
+    {
+        return;
+    }
+
     sink->serverToolIndex[sink->serverToolCount] = index;
-    sink->serverToolName[sink->serverToolCount]  = llmStrDup(name);
+    sink->serverToolName[sink->serverToolCount]  = copy;
     sink->serverToolCount++;
 }
 
@@ -1586,10 +1733,17 @@ static int openaiEncode(LlmBuf* errbuf, const LlmmapiReq* req, int stream,
 
 static int openaiDecode(LlmBuf* errbuf, const char* rawJson, LlmmapiResp* out)
 {
-    (void)errbuf;
     cJSON* root = cJSON_Parse(rawJson);
     if (root == NULL)
     {
+        return -1;
+    }
+
+    cJSON* error = cJSON_GetObjectItem(root, "error");
+    if (error != NULL && !cJSON_IsNull(error))
+    {
+        llmFormatErrorJson(errbuf, error, "OpenAI API error");
+        cJSON_Delete(root);
         return -1;
     }
 
@@ -1620,9 +1774,14 @@ static int openaiDecode(LlmBuf* errbuf, const char* rawJson, LlmmapiResp* out)
                     {
                         llmAddTextPart(&out->message, LLMMAPI_PART_TEXT,
                                        llmJsonStr(part, "text"));
+                        llmRespAddCitationArray(
+                            out, cJSON_GetObjectItem(part, "annotations"));
                     }
                 }
             }
+
+            llmRespAddCitationArray(
+                out, cJSON_GetObjectItem(message, "annotations"));
 
             const char* reasoning = llmJsonStr(message, "reasoning_content");
             if (reasoning != NULL)
@@ -1697,6 +1856,15 @@ static void openaiStreamDecode(const char* payload, LlmStreamSink* sink)
         return;
     }
 
+    cJSON* error = cJSON_GetObjectItem(root, "error");
+    if (error != NULL && !cJSON_IsNull(error))
+    {
+        llmFormatErrorJson(&sink->errbuf, error, "OpenAI stream error");
+        sink->done = 1;
+        cJSON_Delete(root);
+        return;
+    }
+
     cJSON* choices = cJSON_GetObjectItem(root, "choices");
     if (choices != NULL && cJSON_IsArray(choices) &&
         cJSON_GetArraySize(choices) > 0)
@@ -1717,6 +1885,9 @@ static void openaiStreamDecode(const char* payload, LlmStreamSink* sink)
             {
                 llmEmit(sink, LLMAPI_STREAM_THINKING, reasoning, NULL, NULL, 0);
             }
+
+            llmEmitCitationArray(cJSON_GetObjectItem(delta, "annotations"),
+                                 sink);
 
             cJSON* tcs = cJSON_GetObjectItem(delta, "tool_calls");
             if (tcs != NULL && cJSON_IsArray(tcs))
@@ -1847,6 +2018,46 @@ static int anthropicAddFile(cJSON* content, const LlmmapiPart* part)
     return 0;
 }
 
+// Append a message to Anthropic's `msgs` array, skipping empty content arrays
+// and merging consecutive messages of the same role.
+static void anthropicAppendOrMergeMessage(cJSON* msgs, cJSON* m)
+{
+    cJSON* content = cJSON_GetObjectItem(m, "content");
+    if (content == NULL || !cJSON_IsArray(content) ||
+        cJSON_GetArraySize(content) == 0)
+    {
+        cJSON_Delete(m);
+        return;
+    }
+
+    int count = cJSON_GetArraySize(msgs);
+    if (count > 0)
+    {
+        cJSON* prev = cJSON_GetArrayItem(msgs, count - 1);
+        const char* prevRole = prev ? llmJsonStr(prev, "role") : NULL;
+        const char* curRole  = llmJsonStr(m, "role");
+        cJSON* prevContent   = prev ? cJSON_GetObjectItem(prev, "content") : NULL;
+
+        if (prevRole != NULL && curRole != NULL &&
+            strcmp(prevRole, curRole) == 0 &&
+            prevContent != NULL && cJSON_IsArray(prevContent))
+        {
+            while (cJSON_GetArraySize(content) > 0)
+            {
+                cJSON* item = cJSON_DetachItemFromArray(content, 0);
+                if (item != NULL)
+                {
+                    cJSON_AddItemToArray(prevContent, item);
+                }
+            }
+            cJSON_Delete(m);
+            return;
+        }
+    }
+
+    cJSON_AddItemToArray(msgs, m);
+}
+
 static int anthropicEncodeMessage(LlmBuf* errbuf, const LlmmapiMessage* msg,
                                   cJSON* msgs)
 {
@@ -1954,7 +2165,7 @@ static int anthropicEncodeMessage(LlmBuf* errbuf, const LlmmapiMessage* msg,
         // THINKING and TOOL_RESULT are not sent back as input.
     }
 
-    cJSON_AddItemToArray(msgs, m);
+    anthropicAppendOrMergeMessage(msgs, m);
 
     return 0;
 }
@@ -2114,7 +2325,7 @@ static int anthropicEncode(LlmBuf* errbuf, const LlmmapiReq* req, int stream,
             }
 
             i = j - 1;
-            cJSON_AddItemToArray(msgs, m);
+            anthropicAppendOrMergeMessage(msgs, m);
             continue;
         }
 
@@ -2179,10 +2390,17 @@ static int anthropicEncode(LlmBuf* errbuf, const LlmmapiReq* req, int stream,
 static int anthropicDecode(LlmBuf* errbuf, const char* rawJson,
                            LlmmapiResp* out)
 {
-    (void)errbuf;
     cJSON* root = cJSON_Parse(rawJson);
     if (root == NULL)
     {
+        return -1;
+    }
+
+    cJSON* error = cJSON_GetObjectItem(root, "error");
+    if (error != NULL && !cJSON_IsNull(error))
+    {
+        llmFormatErrorJson(errbuf, error, "Anthropic API error");
+        cJSON_Delete(root);
         return -1;
     }
 
@@ -2433,19 +2651,27 @@ static void anthropicStreamDecode(const char* payload, LlmStreamSink* sink)
         sink->done = 1;
         llmEmit(sink, LLMAPI_STREAM_DONE, NULL, NULL, NULL, 0);
     }
+    else if (strcmp(type, "error") == 0)
+    {
+        llmFormatErrorJson(&sink->errbuf, cJSON_GetObjectItem(root, "error"),
+                           "Anthropic stream error");
+        sink->done = 1;
+    }
 
     cJSON_Delete(root);
 }
 
 // ==================== Provider: OpenAI Responses ====================
 
-static void responsesAddInputPart(cJSON* content, const LlmmapiPart* part)
+static void responsesAddInputPart(cJSON* content, const LlmmapiPart* part,
+                                  int isAssistant)
 {
     if (part->type == LLMMAPI_PART_TEXT)
     {
         cJSON* b = cJSON_CreateObject();
         if (b == NULL) return;
-        cJSON_AddStringToObject(b, "type", "input_text");
+        cJSON_AddStringToObject(b, "type",
+                                isAssistant ? "output_text" : "input_text");
         cJSON_AddStringToObject(b, "text", part->text ? part->text : "");
         cJSON_AddItemToArray(content, b);
     }
@@ -2551,7 +2777,7 @@ static int responsesEncode(LlmBuf* errbuf, const LlmmapiReq* req, int stream,
         // Provider-native output items (e.g. web_search_call) are replayed
         // as top-level input items for the Responses API.
         int hadRawBlock = 0;
-        int hasNonRawPart = 0;
+        int hasEncodablePart = 0;
         for (size_t j = 0; j < msg->partCount; j++)
         {
             const LlmmapiPart* part = &msg->parts[j];
@@ -2572,13 +2798,13 @@ static int responsesEncode(LlmBuf* errbuf, const LlmmapiReq* req, int stream,
                 }
                 hadRawBlock = 1;
             }
-            else
+            else if (part->type != LLMMAPI_PART_THINKING)
             {
-                hasNonRawPart = 1;
+                hasEncodablePart = 1;
             }
         }
 
-        if (hadRawBlock && !hasNonRawPart)
+        if ((hadRawBlock || msg->partCount > 0) && !hasEncodablePart)
         {
             continue;
         }
@@ -2624,7 +2850,7 @@ static int responsesEncode(LlmBuf* errbuf, const LlmmapiReq* req, int stream,
                         cJSON* b = cJSON_CreateObject();
                         if (b != NULL)
                         {
-                            cJSON_AddStringToObject(b, "type", "input_text");
+                            cJSON_AddStringToObject(b, "type", "output_text");
                             cJSON_AddStringToObject(b, "text", text);
                             cJSON_AddItemToArray(content, b);
                         }
@@ -2661,9 +2887,8 @@ static int responsesEncode(LlmBuf* errbuf, const LlmmapiReq* req, int stream,
         cJSON* item = cJSON_CreateObject();
         if (item == NULL) continue;
 
-        const char* role = (strcmp(msg->role, LLMAPI_ROLE_ASSISTANT) == 0)
-                               ? "assistant"
-                               : "user";
+        int isAssistant = (strcmp(msg->role, LLMAPI_ROLE_ASSISTANT) == 0);
+        const char* role = isAssistant ? "assistant" : "user";
         cJSON_AddStringToObject(item, "role", role);
 
         int hasMultipart = 0;
@@ -2690,7 +2915,7 @@ static int responsesEncode(LlmBuf* errbuf, const LlmmapiReq* req, int stream,
             {
                 for (size_t j = 0; j < msg->partCount; j++)
                 {
-                    responsesAddInputPart(content, &msg->parts[j]);
+                    responsesAddInputPart(content, &msg->parts[j], isAssistant);
                 }
             }
         }
@@ -2814,46 +3039,8 @@ static int responsesDecode(LlmBuf* errbuf, const char* rawJson,
                             llmAddTextPart(&out->message, LLMMAPI_PART_TEXT,
                                            llmJsonStr(part, "text"));
 
-                            cJSON* annotations =
-                                cJSON_GetObjectItem(part, "annotations");
-                            if (annotations != NULL &&
-                                cJSON_IsArray(annotations))
-                            {
-                                cJSON* a = NULL;
-                                cJSON_ArrayForEach(a, annotations)
-                                {
-                                    const char* atype =
-                                        llmJsonStr(a, "type");
-                                    if (atype == NULL ||
-                                        strcmp(atype, "url_citation") != 0)
-                                    {
-                                        continue;
-                                    }
-
-                                    const char* url = llmJsonStr(a, "url");
-                                    if (url == NULL)
-                                    {
-                                        continue;
-                                    }
-
-                                    LlmmapiCitation* c =
-                                        llmRespAddCitation(out);
-                                    if (c == NULL)
-                                    {
-                                        continue;
-                                    }
-
-                                    c->url        = llmStrDup(url);
-                                    c->title      = llmStrDup(
-                                        llmJsonStr(a, "title"));
-                                    c->startIndex = -1;
-                                    c->endIndex   = -1;
-                                    llmJsonLong(a, "start_index",
-                                                &c->startIndex);
-                                    llmJsonLong(a, "end_index",
-                                                &c->endIndex);
-                                }
-                            }
+                            llmRespAddCitationArray(
+                                out, cJSON_GetObjectItem(part, "annotations"));
                         }
                     }
                 }
@@ -2953,26 +3140,7 @@ static int responsesDecode(LlmBuf* errbuf, const char* rawJson,
     cJSON* error = cJSON_GetObjectItem(root, "error");
     if (error != NULL && !cJSON_IsNull(error))
     {
-        const char* etype   = llmJsonStr(error, "type");
-        const char* message = llmJsonStr(error, "message");
-
-        if (etype != NULL && message != NULL)
-        {
-            llmBufAppendFmt(errbuf, "%s: %s", etype, message);
-        }
-        else if (message != NULL)
-        {
-            llmBufAppend(errbuf, message);
-        }
-        else if (etype != NULL)
-        {
-            llmBufAppend(errbuf, etype);
-        }
-        else
-        {
-            llmBufAppend(errbuf, "Responses API error");
-        }
-
+        llmFormatErrorJson(errbuf, error, "Responses API error");
         cJSON_Delete(root);
         return -1;
     }
@@ -3090,51 +3258,63 @@ static void responsesStreamDecode(const char* payload, LlmStreamSink* sink)
             }
         }
 
-        // Fallback: some providers only carry annotations in the final payload.
-        if (!sink->hadCitation && response != NULL)
+        if (strcmp(type, "response.failed") == 0)
         {
-            cJSON* output = cJSON_GetObjectItem(response, "output");
-            if (output != NULL && cJSON_IsArray(output))
+            cJSON* err = response ? cJSON_GetObjectItem(response, "error")
+                                  : NULL;
+            llmFormatErrorJson(&sink->errbuf, err, "Responses stream failed");
+            sink->done = 1;
+        }
+        else
+        {
+            // Fallback: some providers only carry annotations in the final payload.
+            if (!sink->hadCitation && response != NULL)
             {
-                cJSON* oitem = NULL;
-                cJSON_ArrayForEach(oitem, output)
+                cJSON* output = cJSON_GetObjectItem(response, "output");
+                if (output != NULL && cJSON_IsArray(output))
                 {
-                    const char* otype = llmJsonStr(oitem, "type");
-                    if (otype == NULL || strcmp(otype, "message") != 0)
+                    cJSON* oitem = NULL;
+                    cJSON_ArrayForEach(oitem, output)
                     {
-                        continue;
-                    }
-
-                    cJSON* content = cJSON_GetObjectItem(oitem, "content");
-                    if (content == NULL || !cJSON_IsArray(content))
-                    {
-                        continue;
-                    }
-
-                    cJSON* part = NULL;
-                    cJSON_ArrayForEach(part, content)
-                    {
-                        const char* ptype = llmJsonStr(part, "type");
-                        if (ptype == NULL ||
-                            strcmp(ptype, "output_text") != 0)
+                        const char* otype = llmJsonStr(oitem, "type");
+                        if (otype == NULL || strcmp(otype, "message") != 0)
                         {
                             continue;
                         }
 
-                        llmEmitCitationArray(
-                            cJSON_GetObjectItem(part, "annotations"), sink);
+                        cJSON* content = cJSON_GetObjectItem(oitem, "content");
+                        if (content == NULL || !cJSON_IsArray(content))
+                        {
+                            continue;
+                        }
+
+                        cJSON* part = NULL;
+                        cJSON_ArrayForEach(part, content)
+                        {
+                            const char* ptype = llmJsonStr(part, "type");
+                            if (ptype == NULL ||
+                                strcmp(ptype, "output_text") != 0)
+                            {
+                                continue;
+                            }
+
+                            llmEmitCitationArray(
+                                cJSON_GetObjectItem(part, "annotations"), sink);
+                        }
                     }
                 }
             }
-        }
 
-        sink->done = 1;
-        llmEmit(sink, LLMAPI_STREAM_DONE, NULL, NULL, NULL, 0);
+            sink->done = 1;
+            llmEmit(sink, LLMAPI_STREAM_DONE, NULL, NULL, NULL, 0);
+        }
     }
     else if (strcmp(type, "error") == 0)
     {
+        cJSON* err = cJSON_GetObjectItem(root, "error");
+        llmFormatErrorJson(&sink->errbuf, err ? err : root,
+                           "Responses stream error");
         sink->done = 1;
-        llmEmit(sink, LLMAPI_STREAM_DONE, NULL, NULL, NULL, 0);
     }
 
     cJSON_Delete(root);
@@ -3240,12 +3420,20 @@ static int llmBuildHeaders(LlmmapiCtx* ctx, const LlmProvider* provider,
 
     size_t n = 0;
 
-    if (n + 1 >= headersCap) return -1;
+    if (n + 1 >= headersCap)
+    {
+        llmBufAppend(&ctx->errbuf, "Too many HTTP headers");
+        return -1;
+    }
     headers[n++] = "Content-Type: application/json";
 
     if (stream)
     {
-        if (n + 1 >= headersCap) return -1;
+        if (n + 1 >= headersCap)
+        {
+            llmBufAppend(&ctx->errbuf, "Too many HTTP headers");
+            return -1;
+        }
         headers[n++] = "Accept: text/event-stream";
     }
 
@@ -3260,7 +3448,11 @@ static int llmBuildHeaders(LlmmapiCtx* ctx, const LlmProvider* provider,
             return -1;
         }
 
-        if (n + 1 >= headersCap) return -1;
+        if (n + 1 >= headersCap)
+        {
+            llmBufAppend(&ctx->errbuf, "Too many HTTP headers");
+            return -1;
+        }
         headers[n++] = authBuf->data;
     }
 
@@ -3268,7 +3460,11 @@ static int llmBuildHeaders(LlmmapiCtx* ctx, const LlmProvider* provider,
     {
         for (size_t i = 0; provider->staticHeaders[i] != NULL; i++)
         {
-            if (n + 1 >= headersCap) return -1;
+            if (n + 1 >= headersCap)
+            {
+                llmBufAppend(&ctx->errbuf, "Too many HTTP headers");
+                return -1;
+            }
             headers[n++] = provider->staticHeaders[i];
         }
     }
@@ -3284,7 +3480,7 @@ static int llmCollectChunk(const void* data, size_t len, void* userdata)
 {
     LlmBuf* buf = (LlmBuf*)userdata;
 
-    if (llmBufGrow(buf, buf->len + len + 1) != 0)
+    if (llmBufReserveAdd(buf, len) != 0)
     {
         return 0;
     }
@@ -3412,6 +3608,13 @@ LlmmapiResp* llmapiChatComplete(LlmmapiCtx* ctx,
 
     llmMessageInit(&resp->message);
     resp->message.role = llmStrDup("assistant");
+    if (resp->message.role == NULL)
+    {
+        llmBufAppend(&ctx->errbuf, "Out of memory");
+        llmBufFree(&respBuf);
+        llmapiRespFree(resp);
+        return NULL;
+    }
 
     if (provider->decode(&ctx->errbuf, respBuf.data ? respBuf.data : "", resp) != 0)
     {
@@ -3468,14 +3671,20 @@ static int llmStreamWriteCallback(const void* data, size_t total,
     struct LlmStreamCtx* sctx = (struct LlmStreamCtx*)userdata;
     const char* ptr = (const char*)data;
 
-    if (llmBufGrow(&sctx->rawBuf, sctx->rawBuf.len + total + 1) != 0)
+    if (sctx->rawBuf.len < LLMAPI_STREAM_ERR_RAW_MAX && total > 0)
     {
-        return 0;
-    }
+        size_t avail = LLMAPI_STREAM_ERR_RAW_MAX - sctx->rawBuf.len;
+        size_t copyLen = total < avail ? total : avail;
 
-    memcpy(sctx->rawBuf.data + sctx->rawBuf.len, ptr, total);
-    sctx->rawBuf.len += total;
-    sctx->rawBuf.data[sctx->rawBuf.len] = '\0';
+        if (llmBufReserveAdd(&sctx->rawBuf, copyLen) != 0)
+        {
+            return 0;
+        }
+
+        memcpy(sctx->rawBuf.data + sctx->rawBuf.len, ptr, copyLen);
+        sctx->rawBuf.len += copyLen;
+        sctx->rawBuf.data[sctx->rawBuf.len] = '\0';
+    }
 
     for (size_t i = 0; i < total; i++)
     {
@@ -3589,6 +3798,7 @@ int llmapiChatCompleteStream(LlmmapiCtx* ctx,
     sctx.sink.done       = 0;
     sctx.sink.inputTokens  = 0;
     sctx.sink.outputTokens = 0;
+    llmBufInit(&sctx.sink.errbuf);
     sctx.sink.hadCitation  = 0;
     sctx.sink.serverToolCount = 0;
 
@@ -3626,6 +3836,7 @@ int llmapiChatCompleteStream(LlmmapiCtx* ctx,
     {
         llmBufAppend(&ctx->errbuf,
                      (result.error != NULL) ? result.error : "transport error");
+        llmBufFree(&sctx.sink.errbuf);
         llmBufFree(&sctx.rawBuf);
         return -1;
     }
@@ -3634,11 +3845,20 @@ int llmapiChatCompleteStream(LlmmapiCtx* ctx,
     {
         llmBufAppendFmt(&ctx->errbuf, "HTTP %ld: %s", result.status,
                         sctx.rawBuf.data ? sctx.rawBuf.data : "");
+        llmBufFree(&sctx.sink.errbuf);
         llmBufFree(&sctx.rawBuf);
         return -1;
     }
 
     llmBufFree(&sctx.rawBuf);
+
+    if (sctx.sink.errbuf.len > 0)
+    {
+        llmBufAppend(&ctx->errbuf, sctx.sink.errbuf.data);
+        llmBufFree(&sctx.sink.errbuf);
+        return -1;
+    }
+    llmBufFree(&sctx.sink.errbuf);
 
     if (!sctx.sink.done)
     {
@@ -3668,11 +3888,23 @@ void llmapiStreamGetUsage(LlmmapiCtx* ctx,
 // ==================== Async completion ====================
 
 #if defined(__GNUC__) || defined(__clang__)
-#define LLM_ATOMIC_LOAD(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
-#define LLM_ATOMIC_STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define LLM_ATOMIC_LOAD_LONG(p)         __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define LLM_ATOMIC_STORE_LONG(p, v)     __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define LLM_ATOMIC_EXCHANGE_LONG(p, v)  __atomic_exchange_n((p), (v), __ATOMIC_ACQ_REL)
+#elif defined(_MSC_VER)
+#define LLM_ATOMIC_LOAD_LONG(p)         _InterlockedCompareExchange((volatile long*)(p), 0, 0)
+#define LLM_ATOMIC_STORE_LONG(p, v)     (void)_InterlockedExchange((volatile long*)(p), (long)(v))
+#define LLM_ATOMIC_EXCHANGE_LONG(p, v)  _InterlockedExchange((volatile long*)(p), (long)(v))
 #else
-#define LLM_ATOMIC_LOAD(p)     (*(p))
-#define LLM_ATOMIC_STORE(p, v) (*(p) = (v))
+#define LLM_ATOMIC_LOAD_LONG(p)         (*(volatile const long*)(p))
+#define LLM_ATOMIC_STORE_LONG(p, v)     (*(volatile long*)(p) = (long)(v))
+static long llmAtomicExchangeFallback(volatile long* p, long v)
+{
+    long old = *p;
+    *p = v;
+    return old;
+}
+#define LLM_ATOMIC_EXCHANGE_LONG(p, v)  llmAtomicExchangeFallback((p), (v))
 #endif
 
 struct LlmmapiCall
@@ -3698,8 +3930,8 @@ struct LlmmapiCall
     long         outputTokens;
     long         totalTokens;
 
-    int finished;
-    int cancelled;
+    long finished;
+    long cancelled;
 
     LlmmapiAsyncOp*      op;
     LlmmapiAsyncTransport asyncTransport;
@@ -3710,13 +3942,10 @@ static void llmAsyncTransportDone(void* userdata,
 {
     LlmmapiCall* call = (LlmmapiCall*)userdata;
 
-    if (call->finished)
+    if (LLM_ATOMIC_EXCHANGE_LONG(&call->finished, 1) != 0)
     {
         return;
     }
-    call->finished = 1;
-
-    LLM_ATOMIC_STORE(&call->op, NULL);
 
     if (result == NULL)
     {
@@ -3736,7 +3965,7 @@ static void llmAsyncTransportDone(void* userdata,
         llmBufAppendFmt(&call->errbuf, "HTTP %ld: %s", result->status, body);
     }
 
-    int cancelled = LLM_ATOMIC_LOAD(&call->cancelled);
+    long cancelled = LLM_ATOMIC_LOAD_LONG(&call->cancelled);
 
     if (call->stream)
     {
@@ -3751,6 +3980,12 @@ static void llmAsyncTransportDone(void* userdata,
         call->inputTokens  = call->sctx.sink.inputTokens;
         call->outputTokens = call->sctx.sink.outputTokens;
         call->totalTokens  = call->inputTokens + call->outputTokens;
+
+        if (call->errbuf.len == 0 && call->sctx.sink.errbuf.len > 0)
+        {
+            llmBufAppend(&call->errbuf, call->sctx.sink.errbuf.data);
+        }
+        llmBufFree(&call->sctx.sink.errbuf);
 
         if (!cancelled && call->errbuf.len == 0 && !call->sctx.sink.done)
         {
@@ -3770,9 +4005,15 @@ static void llmAsyncTransportDone(void* userdata,
             llmMessageInit(&resp->message);
             resp->message.role = llmStrDup("assistant");
 
-            if (call->provider->decode(
-                    &call->errbuf,
-                    call->respBuf.data ? call->respBuf.data : "", resp) != 0)
+            if (resp->message.role == NULL)
+            {
+                llmBufAppend(&call->errbuf, "Out of memory");
+                llmapiRespFree(resp);
+            }
+            else if (call->provider->decode(
+                         &call->errbuf,
+                         call->respBuf.data ? call->respBuf.data : "",
+                         resp) != 0)
             {
                 if (call->errbuf.len == 0)
                 {
@@ -3805,7 +4046,7 @@ static int llmAsyncStreamChunk(const void* data, size_t len, void* userdata)
 {
     LlmmapiCall* call = (LlmmapiCall*)userdata;
 
-    if (LLM_ATOMIC_LOAD(&call->cancelled))
+    if (LLM_ATOMIC_LOAD_LONG(&call->cancelled))
     {
         return 0;
     }
@@ -3817,7 +4058,7 @@ static int llmAsyncCollectChunk(const void* data, size_t len, void* userdata)
 {
     LlmmapiCall* call = (LlmmapiCall*)userdata;
 
-    if (LLM_ATOMIC_LOAD(&call->cancelled))
+    if (LLM_ATOMIC_LOAD_LONG(&call->cancelled))
     {
         return 0;
     }
@@ -3909,6 +4150,7 @@ static LlmmapiCall* llmAsyncStart(LlmmapiCtx* ctx,
         call->sctx.sink.done            = 0;
         call->sctx.sink.inputTokens     = 0;
         call->sctx.sink.outputTokens    = 0;
+        llmBufInit(&call->sctx.sink.errbuf);
         call->sctx.sink.hadCitation     = 0;
         call->sctx.sink.serverToolCount = 0;
     }
@@ -3920,21 +4162,18 @@ static LlmmapiCall* llmAsyncStart(LlmmapiCtx* ctx,
     call->httpReq.bodyLen   = call->bodyBuf.len;
     call->httpReq.timeoutMs = 120000L;
 
-    LlmmapiAsyncOp* op = NULL;
     int rc = call->asyncTransport.start(
         call->asyncTransport.userdata, &call->httpReq,
         stream ? llmAsyncStreamChunk : llmAsyncCollectChunk, call,
-        llmAsyncTransportDone, call, &op);
+        llmAsyncTransportDone, call, &call->op);
 
     if (rc != 0)
     {
+        call->op = NULL;
         llmBufAppend(&ctx->errbuf, "async transport start failed");
         llmapiCallFree(call);
         return NULL;
     }
-
-    // Per the contract, start() must not invoke done before returning.
-    LLM_ATOMIC_STORE(&call->op, op);
 
     return call;
 }
@@ -3961,6 +4200,12 @@ LlmmapiCall* llmapiChatCompleteStreamAsync(LlmmapiCtx* ctx,
 {
     if (onEvent == NULL)
     {
+        if (ctx != NULL)
+        {
+            llmBufFree(&ctx->errbuf);
+            llmBufInit(&ctx->errbuf);
+            llmBufAppend(&ctx->errbuf, "stream callback is NULL");
+        }
         return NULL;
     }
 
@@ -3975,12 +4220,12 @@ void llmapiCallCancel(LlmmapiCall* call)
         return;
     }
 
-    LLM_ATOMIC_STORE(&call->cancelled, 1);
+    LLM_ATOMIC_STORE_LONG(&call->cancelled, 1);
 
-    LlmmapiAsyncOp* op = LLM_ATOMIC_LOAD(&call->op);
-    if (op != NULL && call->asyncTransport.cancel != NULL)
+    if (LLM_ATOMIC_LOAD_LONG(&call->finished) == 0 &&
+        call->op != NULL && call->asyncTransport.cancel != NULL)
     {
-        call->asyncTransport.cancel(op);
+        call->asyncTransport.cancel(call->op);
     }
 }
 
@@ -4030,10 +4275,10 @@ void llmapiCallFree(LlmmapiCall* call)
         return;
     }
 
-    LlmmapiAsyncOp* op = LLM_ATOMIC_LOAD(&call->op);
-    if (op != NULL && call->asyncTransport.destroy != NULL)
+    if (call->op != NULL && call->asyncTransport.destroy != NULL)
     {
-        call->asyncTransport.destroy(op);
+        call->asyncTransport.destroy(call->op);
+        call->op = NULL;
     }
 
     llmBufFree(&call->errbuf);
@@ -4046,6 +4291,7 @@ void llmapiCallFree(LlmmapiCall* call)
     {
         llmBufFree(&call->sctx.lineBuf);
         llmBufFree(&call->sctx.rawBuf);
+        llmBufFree(&call->sctx.sink.errbuf);
         llmSinkFreeServerTools(&call->sctx.sink);
     }
 
@@ -4273,6 +4519,11 @@ char* llmapiRequest(LlmmapiCtx* ctx,
                         respBuf.data ? respBuf.data : "");
         llmBufFree(&respBuf);
         return NULL;
+    }
+
+    if (respBuf.data == NULL)
+    {
+        return llmStrDup("");
     }
 
     return llmBufDetach(&respBuf);

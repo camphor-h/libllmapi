@@ -117,6 +117,7 @@ void llmapiSetTransport(LlmmapiCtx* ctx, const LlmmapiTransport* transport);
 //   callback before it returns (defer completion to the loop).
 // - onDone() is invoked exactly once per operation.
 // - cancel() must eventually lead to onDone().
+// - destroy() is invoked by llmapiCallFree() after onDone() has fired.
 // - onChunk/onDone run on the transport's loop thread.
 
 typedef struct LlmmapiAsyncOp LlmmapiAsyncOp;
@@ -359,9 +360,8 @@ void llmapiStreamGetUsage(LlmmapiCtx* ctx,
 //
 // The request is encoded synchronously before these functions return, so `req`
 // may be freed immediately afterwards.  The call handle remains valid until
-// llmapiCallFree().  `done` is invoked from the transport's loop thread,
-// possibly before the *Async function returns if the transport completes
-// synchronously.
+// llmapiCallFree().  `done` is invoked from the transport's loop thread after
+// the *Async function returns (per the async transport contract).
 
 typedef struct LlmmapiCall LlmmapiCall;
 
