@@ -234,7 +234,61 @@ for (size_t i = 0; i < llmapiMessageGetPartCount(m); i++)
 只有 `provider` 与当前协议一致时才会输出（`"anthropic"` / `"openai"` /
 `"openai-responses"`），否则跳过。
 
-### 8. 原始请求
+### 8. 异步 / 事件循环
+
+在同步 transport 之外（或替代它）注入一个 async transport：
+
+```c
+static int myStart(void* ud, const LlmmapiHttpRequest* req,
+                   LlmmapiWriteFn onChunk, void* chunkUd,
+                   LlmmapiTransportDoneFn onDone, void* doneUd,
+                   LlmmapiAsyncOp** outOp)
+{
+    // 把 req 注册到 libuv / asio / epoll / IOCP。
+    // 收到 body 时调用 onChunk(...)，结束时调用 onDone(...)。
+    // 必须在返回前填好 *outOp，且不能在返回前同步回调。
+    return 0;
+}
+
+static int  myCancel(LlmmapiAsyncOp* op)  { /* ... */ return 0; }
+static void myDestroy(LlmmapiAsyncOp* op) { /* ... */ }
+
+LlmmapiAsyncTransport at = { myStart, myCancel, myDestroy, NULL };
+llmapiSetAsyncTransport(ctx, &at);
+```
+
+用法：
+
+```c
+static void onEvent(const LlmmapiStreamEvent* ev, void* ud) { /* ... */ }
+
+static void onDone(LlmmapiCall* call, void* ud)
+{
+    printf("error: %s\n", llmapiCallError(call));
+
+    LlmmapiResp* resp = llmapiCallTakeResponse(call);  // 仅非流式
+    if (resp) { /* 使用 resp */ llmapiRespFree(resp); }
+
+    llmapiCallFree(call);   // 只能在 done 之后释放
+}
+
+LlmmapiCall* call = llmapiChatCompleteStreamAsync(
+    ctx, url, key, req, onEvent, NULL, onDone, NULL);
+
+// req 在调用返回前已完成编码，可以立即释放
+llmapiReqFree(req);
+
+// 任意线程取消：
+llmapiCallCancel(call);
+```
+
+约定：
+- `done` 在 transport 的事件循环线程上执行；
+- `start` 不能在返回前调用回调，完成必须延后到循环；
+- `cancel` 最终必须触发 `onDone`；若 transport 没给错误，库会把错误设为 `"cancelled"`；
+- 只能在 `done` 之后调用 `llmapiCallFree`。
+
+### 9. 原始请求
 
 通过注入的 transport 发送任意字节（使用当前 provider 的鉴权方式）：
 
@@ -293,6 +347,19 @@ char* resp = llmapiRequest(ctx, "https://api.openai.com/v1", "sk-...",
 | `llmapiChatComplete(...)` | 同步调用，返回 `LlmmapiResp*` |
 | `llmapiChatCompleteStream(..., cb, ud)` | 流式调用，中立事件 |
 | `llmapiStreamGetUsage(ctx, &total, &in, &out)` | 上一次流式调用的用量 |
+
+### 异步
+
+| 函数 | 说明 |
+|------|------|
+| `llmapiSetAsyncTransport(ctx, &t)` | 注入事件循环 transport |
+| `llmapiChatCompleteAsync(...)` | 非阻塞普通调用 |
+| `llmapiChatCompleteStreamAsync(...)` | 非阻塞流式调用 |
+| `llmapiCallCancel(call)` | 取消在途调用 |
+| `llmapiCallError(call)` | 错误信息 |
+| `llmapiCallGetUsage(call, ...)` | token 用量 |
+| `llmapiCallTakeResponse(call)` | 取出 `LlmmapiResp*`（非流式） |
+| `llmapiCallFree(call)` | 在 `done` 之后释放 |
 
 ### 响应
 

@@ -244,7 +244,62 @@ for (size_t i = 0; i < llmapiMessageGetPartCount(m); i++)
 A raw block is only emitted when its `provider` matches the active protocol
 (`"anthropic"`, `"openai"`, `"openai-responses"`); others are skipped.
 
-### 8. Raw request
+### 8. Async / event loop
+
+Inject an async transport in addition to (or instead of) the blocking one:
+
+```c
+static int myStart(void* ud, const LlmmapiHttpRequest* req,
+                   LlmmapiWriteFn onChunk, void* chunkUd,
+                   LlmmapiTransportDoneFn onDone, void* doneUd,
+                   LlmmapiAsyncOp** outOp)
+{
+    // Register req with libuv / asio / epoll / IOCP.
+    // Deliver body bytes via onChunk(...) and finish with onDone(...).
+    // Must fill *outOp before returning and must not call back synchronously.
+    return 0;
+}
+
+static int  myCancel(LlmmapiAsyncOp* op)  { /* ... */ return 0; }
+static void myDestroy(LlmmapiAsyncOp* op) { /* ... */ }
+
+LlmmapiAsyncTransport at = { myStart, myCancel, myDestroy, NULL };
+llmapiSetAsyncTransport(ctx, &at);
+```
+
+Then:
+
+```c
+static void onEvent(const LlmmapiStreamEvent* ev, void* ud) { /* ... */ }
+
+static void onDone(LlmmapiCall* call, void* ud)
+{
+    printf("error: %s\n", llmapiCallError(call));
+
+    LlmmapiResp* resp = llmapiCallTakeResponse(call);  // non-streaming only
+    if (resp) { /* use resp */ llmapiRespFree(resp); }
+
+    llmapiCallFree(call);   // free only after done
+}
+
+LlmmapiCall* call = llmapiChatCompleteStreamAsync(
+    ctx, url, key, req, onEvent, NULL, onDone, NULL);
+
+// req is encoded synchronously and may be freed immediately.
+llmapiReqFree(req);
+
+// Cancel from anywhere:
+llmapiCallCancel(call);
+```
+
+Notes:
+- `done` runs on the transport's loop thread.
+- `start` must not invoke callbacks before returning; completion is deferred.
+- `cancel` must eventually cause `onDone`; if the transport reports no error,
+  the library sets the call error to `"cancelled"`.
+- Free the call only after `done` has fired.
+
+### 9. Raw request
 
 Send arbitrary bytes through the injected transport (uses the selected
 provider's auth scheme):
@@ -304,6 +359,19 @@ Buffers the whole response; not for streaming.
 | `llmapiChatComplete(...)` | Sync; returns `LlmmapiResp*` |
 | `llmapiChatCompleteStream(..., cb, ud)` | Streaming; neutral events |
 | `llmapiStreamGetUsage(ctx, &total, &in, &out)` | Usage of the last stream |
+
+### Async
+
+| Function | Description |
+|----------|-------------|
+| `llmapiSetAsyncTransport(ctx, &t)` | Inject the event-loop transport |
+| `llmapiChatCompleteAsync(...)` | Non-blocking completion |
+| `llmapiChatCompleteStreamAsync(...)` | Non-blocking streaming |
+| `llmapiCallCancel(call)` | Cancel an in-flight call |
+| `llmapiCallError(call)` | Error string |
+| `llmapiCallGetUsage(call, ...)` | Token usage |
+| `llmapiCallTakeResponse(call)` | Take `LlmmapiResp*` (non-streaming) |
+| `llmapiCallFree(call)` | Free after `done` |
 
 ### Response
 

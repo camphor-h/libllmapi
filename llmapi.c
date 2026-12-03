@@ -223,6 +223,9 @@ struct LlmmapiCtx
     int              hasTransport;
     LlmmapiTransport transport;
 
+    int                   hasAsyncTransport;
+    LlmmapiAsyncTransport asyncTransport;
+
     LlmmapiApi api;
 
     long lastTotalTokens;
@@ -511,6 +514,10 @@ LlmmapiCtx* llmapiInit(void)
 
     ctx->hasTransport = 0;
     memset(&ctx->transport, 0, sizeof(ctx->transport));
+
+    ctx->hasAsyncTransport = 0;
+    memset(&ctx->asyncTransport, 0, sizeof(ctx->asyncTransport));
+
     ctx->api = LLMMAPI_API_OPENAI;
 
     ctx->lastTotalTokens      = 0;
@@ -580,6 +587,25 @@ void llmapiSetApi(LlmmapiCtx* ctx, LlmmapiApi api)
     {
         ctx->api = api;
     }
+}
+
+void llmapiSetAsyncTransport(LlmmapiCtx* ctx,
+                             const LlmmapiAsyncTransport* transport)
+{
+    if (ctx == NULL)
+    {
+        return;
+    }
+
+    if (transport == NULL || transport->start == NULL)
+    {
+        ctx->hasAsyncTransport = 0;
+        memset(&ctx->asyncTransport, 0, sizeof(ctx->asyncTransport));
+        return;
+    }
+
+    ctx->asyncTransport    = *transport;
+    ctx->hasAsyncTransport = 1;
 }
 
 // ==================== Request ====================
@@ -1235,9 +1261,9 @@ typedef struct
     const char*        authPrefix;
     const char* const* staticHeaders;
 
-    int  (*encode)(LlmmapiCtx* ctx, const LlmmapiReq* req, int stream,
+    int  (*encode)(LlmBuf* errbuf, const LlmmapiReq* req, int stream,
                    LlmBuf* body);
-    int  (*decode)(LlmmapiCtx* ctx, const char* rawJson, LlmmapiResp* out);
+    int  (*decode)(LlmBuf* errbuf, const char* rawJson, LlmmapiResp* out);
     void (*streamDecode)(const char* payload, LlmStreamSink* sink);
 } LlmProvider;
 
@@ -1511,10 +1537,10 @@ static void llmAddCommonParams(const LlmmapiReq* req, cJSON* root, int stream,
     }
 }
 
-static int openaiEncode(LlmmapiCtx* ctx, const LlmmapiReq* req, int stream,
+static int openaiEncode(LlmBuf* errbuf, const LlmmapiReq* req, int stream,
                         LlmBuf* body)
 {
-    (void)ctx;
+    (void)errbuf;
 
     cJSON* root = cJSON_CreateObject();
     if (root == NULL)
@@ -1558,9 +1584,9 @@ static int openaiEncode(LlmmapiCtx* ctx, const LlmmapiReq* req, int stream,
     return rc;
 }
 
-static int openaiDecode(LlmmapiCtx* ctx, const char* rawJson, LlmmapiResp* out)
+static int openaiDecode(LlmBuf* errbuf, const char* rawJson, LlmmapiResp* out)
 {
-    (void)ctx;
+    (void)errbuf;
     cJSON* root = cJSON_Parse(rawJson);
     if (root == NULL)
     {
@@ -1821,7 +1847,7 @@ static int anthropicAddFile(cJSON* content, const LlmmapiPart* part)
     return 0;
 }
 
-static int anthropicEncodeMessage(LlmmapiCtx* ctx, const LlmmapiMessage* msg,
+static int anthropicEncodeMessage(LlmBuf* errbuf, const LlmmapiMessage* msg,
                                   cJSON* msgs)
 {
     if (llmMessageAllRawExcluded(msg, "anthropic"))
@@ -1835,7 +1861,6 @@ static int anthropicEncodeMessage(LlmmapiCtx* ctx, const LlmmapiMessage* msg,
     if (isTool)
     {
         // Handled by the caller (which merges consecutive tool messages).
-        (void)ctx;
         return 0;
     }
 
@@ -1873,8 +1898,7 @@ static int anthropicEncodeMessage(LlmmapiCtx* ctx, const LlmmapiMessage* msg,
         {
             if (anthropicAddImage(content, part) != 0)
             {
-                llmBufAppend(&ctx->errbuf,
-                             "Anthropic: image part needs a url");
+                llmBufAppend(errbuf, "Anthropic: image part needs a url");
                 cJSON_Delete(m);
                 return -1;
             }
@@ -1883,7 +1907,7 @@ static int anthropicEncodeMessage(LlmmapiCtx* ctx, const LlmmapiMessage* msg,
         {
             if (anthropicAddFile(content, part) != 0)
             {
-                llmBufAppend(&ctx->errbuf,
+                llmBufAppend(errbuf,
                              "Anthropic: file part needs an inline data URL");
                 cJSON_Delete(m);
                 return -1;
@@ -1978,7 +2002,7 @@ static void anthropicAddTools(const LlmmapiReq* req, cJSON* root)
     llmAppendRawTools(req, tools);
 }
 
-static int anthropicEncode(LlmmapiCtx* ctx, const LlmmapiReq* req, int stream,
+static int anthropicEncode(LlmBuf* errbuf, const LlmmapiReq* req, int stream,
                            LlmBuf* body)
 {
     cJSON* root = cJSON_CreateObject();
@@ -2094,7 +2118,7 @@ static int anthropicEncode(LlmmapiCtx* ctx, const LlmmapiReq* req, int stream,
             continue;
         }
 
-        if (anthropicEncodeMessage(ctx, msg, msgs) != 0)
+        if (anthropicEncodeMessage(errbuf, msg, msgs) != 0)
         {
             cJSON_Delete(root);
             return -1;
@@ -2152,10 +2176,10 @@ static int anthropicEncode(LlmmapiCtx* ctx, const LlmmapiReq* req, int stream,
     return rc;
 }
 
-static int anthropicDecode(LlmmapiCtx* ctx, const char* rawJson,
+static int anthropicDecode(LlmBuf* errbuf, const char* rawJson,
                            LlmmapiResp* out)
 {
-    (void)ctx;
+    (void)errbuf;
     cJSON* root = cJSON_Parse(rawJson);
     if (root == NULL)
     {
@@ -2465,10 +2489,10 @@ static void responsesAddInputPart(cJSON* content, const LlmmapiPart* part)
     }
 }
 
-static int responsesEncode(LlmmapiCtx* ctx, const LlmmapiReq* req, int stream,
+static int responsesEncode(LlmBuf* errbuf, const LlmmapiReq* req, int stream,
                            LlmBuf* body)
 {
-    (void)ctx;
+    (void)errbuf;
 
     cJSON* root = cJSON_CreateObject();
     if (root == NULL)
@@ -2752,7 +2776,7 @@ static int responsesEncode(LlmmapiCtx* ctx, const LlmmapiReq* req, int stream,
     return rc;
 }
 
-static int responsesDecode(LlmmapiCtx* ctx, const char* rawJson,
+static int responsesDecode(LlmBuf* errbuf, const char* rawJson,
                            LlmmapiResp* out)
 {
     cJSON* root = cJSON_Parse(rawJson);
@@ -2934,19 +2958,19 @@ static int responsesDecode(LlmmapiCtx* ctx, const char* rawJson,
 
         if (etype != NULL && message != NULL)
         {
-            llmBufAppendFmt(&ctx->errbuf, "%s: %s", etype, message);
+            llmBufAppendFmt(errbuf, "%s: %s", etype, message);
         }
         else if (message != NULL)
         {
-            llmBufAppend(&ctx->errbuf, message);
+            llmBufAppend(errbuf, message);
         }
         else if (etype != NULL)
         {
-            llmBufAppend(&ctx->errbuf, etype);
+            llmBufAppend(errbuf, etype);
         }
         else
         {
-            llmBufAppend(&ctx->errbuf, "Responses API error");
+            llmBufAppend(errbuf, "Responses API error");
         }
 
         cJSON_Delete(root);
@@ -3308,7 +3332,7 @@ LlmmapiResp* llmapiChatComplete(LlmmapiCtx* ctx,
     LlmBuf bodyBuf;
     llmBufInit(&bodyBuf);
 
-    if (provider->encode(ctx, req, 0, &bodyBuf) != 0)
+    if (provider->encode(&ctx->errbuf, req, 0, &bodyBuf) != 0)
     {
         if (ctx->errbuf.len == 0)
         {
@@ -3389,7 +3413,7 @@ LlmmapiResp* llmapiChatComplete(LlmmapiCtx* ctx,
     llmMessageInit(&resp->message);
     resp->message.role = llmStrDup("assistant");
 
-    if (provider->decode(ctx, respBuf.data ? respBuf.data : "", resp) != 0)
+    if (provider->decode(&ctx->errbuf, respBuf.data ? respBuf.data : "", resp) != 0)
     {
         if (ctx->errbuf.len == 0)
         {
@@ -3524,7 +3548,7 @@ int llmapiChatCompleteStream(LlmmapiCtx* ctx,
     LlmBuf bodyBuf;
     llmBufInit(&bodyBuf);
 
-    if (provider->encode(ctx, req, 1, &bodyBuf) != 0)
+    if (provider->encode(&ctx->errbuf, req, 1, &bodyBuf) != 0)
     {
         if (ctx->errbuf.len == 0)
         {
@@ -3639,6 +3663,394 @@ void llmapiStreamGetUsage(LlmmapiCtx* ctx,
     if (total)  *total  = ctx->lastTotalTokens;
     if (input)  *input  = ctx->lastPromptTokens;
     if (output) *output = ctx->lastCompletionTokens;
+}
+
+// ==================== Async completion ====================
+
+#if defined(__GNUC__) || defined(__clang__)
+#define LLM_ATOMIC_LOAD(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define LLM_ATOMIC_STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#else
+#define LLM_ATOMIC_LOAD(p)     (*(p))
+#define LLM_ATOMIC_STORE(p, v) (*(p) = (v))
+#endif
+
+struct LlmmapiCall
+{
+    const LlmProvider* provider;
+    int                stream;
+
+    LlmBuf errbuf;
+    LlmBuf bodyBuf;
+    LlmBuf urlBuf;
+    LlmBuf authBuf;
+    const char* headers[8];
+    LlmmapiHttpRequest httpReq;
+
+    LlmBuf             respBuf;  // non-streaming response body
+    struct LlmStreamCtx sctx;    // streaming parser state
+
+    LlmmapiCallDoneFn done;
+    void*             doneUd;
+
+    LlmmapiResp* resp;
+    long         inputTokens;
+    long         outputTokens;
+    long         totalTokens;
+
+    int finished;
+    int cancelled;
+
+    LlmmapiAsyncOp*      op;
+    LlmmapiAsyncTransport asyncTransport;
+};
+
+static void llmAsyncTransportDone(void* userdata,
+                                  const LlmmapiHttpResult* result)
+{
+    LlmmapiCall* call = (LlmmapiCall*)userdata;
+
+    if (call->finished)
+    {
+        return;
+    }
+    call->finished = 1;
+
+    LLM_ATOMIC_STORE(&call->op, NULL);
+
+    if (result == NULL)
+    {
+        llmBufAppend(&call->errbuf, "transport error");
+    }
+    else if (result->error != NULL && result->error[0] != '\0')
+    {
+        llmBufAppend(&call->errbuf, result->error);
+    }
+    else if (result->status < 200 || result->status >= 300)
+    {
+        const char* body = call->stream
+                               ? (call->sctx.rawBuf.data
+                                      ? call->sctx.rawBuf.data
+                                      : "")
+                               : (call->respBuf.data ? call->respBuf.data : "");
+        llmBufAppendFmt(&call->errbuf, "HTTP %ld: %s", result->status, body);
+    }
+
+    int cancelled = LLM_ATOMIC_LOAD(&call->cancelled);
+
+    if (call->stream)
+    {
+        if (call->sctx.lineBuf.len > 0)
+        {
+            llmProcessSseLine(&call->sctx, call->sctx.lineBuf.data,
+                              call->sctx.lineBuf.len);
+        }
+        llmBufFree(&call->sctx.lineBuf);
+        llmSinkFreeServerTools(&call->sctx.sink);
+
+        call->inputTokens  = call->sctx.sink.inputTokens;
+        call->outputTokens = call->sctx.sink.outputTokens;
+        call->totalTokens  = call->inputTokens + call->outputTokens;
+
+        if (!cancelled && call->errbuf.len == 0 && !call->sctx.sink.done)
+        {
+            call->sctx.sink.done = 1;
+            llmEmit(&call->sctx.sink, LLMAPI_STREAM_DONE, NULL, NULL, NULL, 0);
+        }
+    }
+    else if (!cancelled && call->errbuf.len == 0)
+    {
+        LlmmapiResp* resp = (LlmmapiResp*)calloc(1, sizeof(LlmmapiResp));
+        if (resp == NULL)
+        {
+            llmBufAppend(&call->errbuf, "Out of memory");
+        }
+        else
+        {
+            llmMessageInit(&resp->message);
+            resp->message.role = llmStrDup("assistant");
+
+            if (call->provider->decode(
+                    &call->errbuf,
+                    call->respBuf.data ? call->respBuf.data : "", resp) != 0)
+            {
+                if (call->errbuf.len == 0)
+                {
+                    llmBufAppend(&call->errbuf, "Failed to parse response");
+                }
+                llmapiRespFree(resp);
+            }
+            else
+            {
+                call->resp         = resp;
+                call->inputTokens  = resp->inputTokens;
+                call->outputTokens = resp->outputTokens;
+                call->totalTokens  = resp->totalTokens;
+            }
+        }
+    }
+
+    if (cancelled && call->errbuf.len == 0)
+    {
+        llmBufAppend(&call->errbuf, "cancelled");
+    }
+
+    if (call->done != NULL)
+    {
+        call->done(call, call->doneUd);
+    }
+}
+
+static int llmAsyncStreamChunk(const void* data, size_t len, void* userdata)
+{
+    LlmmapiCall* call = (LlmmapiCall*)userdata;
+
+    if (LLM_ATOMIC_LOAD(&call->cancelled))
+    {
+        return 0;
+    }
+
+    return llmStreamWriteCallback(data, len, &call->sctx);
+}
+
+static int llmAsyncCollectChunk(const void* data, size_t len, void* userdata)
+{
+    LlmmapiCall* call = (LlmmapiCall*)userdata;
+
+    if (LLM_ATOMIC_LOAD(&call->cancelled))
+    {
+        return 0;
+    }
+
+    return llmCollectChunk(data, len, &call->respBuf);
+}
+
+static LlmmapiCall* llmAsyncStart(LlmmapiCtx* ctx,
+                                  const char* baseUrl,
+                                  const char* apiKey,
+                                  const LlmmapiReq* req,
+                                  int stream,
+                                  LlmmapiStreamCb onEvent,
+                                  void* eventUserdata,
+                                  LlmmapiCallDoneFn done,
+                                  void* doneUserdata)
+{
+    if (ctx == NULL || baseUrl == NULL || req == NULL || done == NULL)
+    {
+        return NULL;
+    }
+
+    llmBufFree(&ctx->errbuf);
+    llmBufInit(&ctx->errbuf);
+
+    if (!ctx->hasAsyncTransport)
+    {
+        llmBufAppend(&ctx->errbuf,
+                     "no async transport set (call llmapiSetAsyncTransport)");
+        return NULL;
+    }
+
+    if (llmHasCrlf(baseUrl))
+    {
+        llmBufAppend(&ctx->errbuf, "baseUrl contains invalid characters");
+        return NULL;
+    }
+
+    LlmmapiCall* call = (LlmmapiCall*)calloc(1, sizeof(LlmmapiCall));
+    if (call == NULL)
+    {
+        llmBufAppend(&ctx->errbuf, "Out of memory");
+        return NULL;
+    }
+
+    call->provider       = llmGetProvider(ctx);
+    call->stream         = stream;
+    call->done           = done;
+    call->doneUd         = doneUserdata;
+    call->asyncTransport = ctx->asyncTransport;
+    llmBufInit(&call->errbuf);
+    llmBufInit(&call->bodyBuf);
+    llmBufInit(&call->urlBuf);
+    llmBufInit(&call->authBuf);
+    llmBufInit(&call->respBuf);
+
+    if (call->provider->encode(&ctx->errbuf, req, stream,
+                               &call->bodyBuf) != 0)
+    {
+        if (ctx->errbuf.len == 0)
+        {
+            llmBufAppend(&ctx->errbuf, "Failed to build request body");
+        }
+        llmapiCallFree(call);
+        return NULL;
+    }
+
+    if (llmJoinUrl(&call->urlBuf, baseUrl, call->provider->path) != 0)
+    {
+        llmBufAppend(&ctx->errbuf, "Failed to build request URL");
+        llmapiCallFree(call);
+        return NULL;
+    }
+
+    if (llmBuildHeaders(ctx, call->provider, apiKey, stream, &call->authBuf,
+                        call->headers, 8) != 0)
+    {
+        llmapiCallFree(call);
+        return NULL;
+    }
+
+    if (stream)
+    {
+        llmBufInit(&call->sctx.lineBuf);
+        llmBufInit(&call->sctx.rawBuf);
+        call->sctx.provider = call->provider;
+        call->sctx.sink.cb              = onEvent;
+        call->sctx.sink.userdata        = eventUserdata;
+        call->sctx.sink.done            = 0;
+        call->sctx.sink.inputTokens     = 0;
+        call->sctx.sink.outputTokens    = 0;
+        call->sctx.sink.hadCitation     = 0;
+        call->sctx.sink.serverToolCount = 0;
+    }
+
+    call->httpReq.method    = "POST";
+    call->httpReq.url       = call->urlBuf.data;
+    call->httpReq.headers   = call->headers;
+    call->httpReq.body      = call->bodyBuf.data;
+    call->httpReq.bodyLen   = call->bodyBuf.len;
+    call->httpReq.timeoutMs = 120000L;
+
+    LlmmapiAsyncOp* op = NULL;
+    int rc = call->asyncTransport.start(
+        call->asyncTransport.userdata, &call->httpReq,
+        stream ? llmAsyncStreamChunk : llmAsyncCollectChunk, call,
+        llmAsyncTransportDone, call, &op);
+
+    if (rc != 0)
+    {
+        llmBufAppend(&ctx->errbuf, "async transport start failed");
+        llmapiCallFree(call);
+        return NULL;
+    }
+
+    // Per the contract, start() must not invoke done before returning.
+    LLM_ATOMIC_STORE(&call->op, op);
+
+    return call;
+}
+
+LlmmapiCall* llmapiChatCompleteAsync(LlmmapiCtx* ctx,
+                                     const char* baseUrl,
+                                     const char* apiKey,
+                                     const LlmmapiReq* req,
+                                     LlmmapiCallDoneFn done,
+                                     void* userdata)
+{
+    return llmAsyncStart(ctx, baseUrl, apiKey, req, 0,
+                         NULL, NULL, done, userdata);
+}
+
+LlmmapiCall* llmapiChatCompleteStreamAsync(LlmmapiCtx* ctx,
+                                           const char* baseUrl,
+                                           const char* apiKey,
+                                           const LlmmapiReq* req,
+                                           LlmmapiStreamCb onEvent,
+                                           void* eventUserdata,
+                                           LlmmapiCallDoneFn done,
+                                           void* doneUserdata)
+{
+    if (onEvent == NULL)
+    {
+        return NULL;
+    }
+
+    return llmAsyncStart(ctx, baseUrl, apiKey, req, 1,
+                         onEvent, eventUserdata, done, doneUserdata);
+}
+
+void llmapiCallCancel(LlmmapiCall* call)
+{
+    if (call == NULL)
+    {
+        return;
+    }
+
+    LLM_ATOMIC_STORE(&call->cancelled, 1);
+
+    LlmmapiAsyncOp* op = LLM_ATOMIC_LOAD(&call->op);
+    if (op != NULL && call->asyncTransport.cancel != NULL)
+    {
+        call->asyncTransport.cancel(op);
+    }
+}
+
+const char* llmapiCallError(const LlmmapiCall* call)
+{
+    if (call == NULL)
+    {
+        return "";
+    }
+
+    return call->errbuf.data ? call->errbuf.data : "";
+}
+
+void llmapiCallGetUsage(const LlmmapiCall* call,
+                        long* input, long* output, long* total)
+{
+    if (call == NULL)
+    {
+        if (input)  *input = 0;
+        if (output) *output = 0;
+        if (total)  *total = 0;
+        return;
+    }
+
+    if (input)  *input  = call->inputTokens;
+    if (output) *output = call->outputTokens;
+    if (total)  *total  = call->totalTokens;
+}
+
+LlmmapiResp* llmapiCallTakeResponse(LlmmapiCall* call)
+{
+    if (call == NULL)
+    {
+        return NULL;
+    }
+
+    LlmmapiResp* resp = call->resp;
+    call->resp = NULL;
+
+    return resp;
+}
+
+void llmapiCallFree(LlmmapiCall* call)
+{
+    if (call == NULL)
+    {
+        return;
+    }
+
+    LlmmapiAsyncOp* op = LLM_ATOMIC_LOAD(&call->op);
+    if (op != NULL && call->asyncTransport.destroy != NULL)
+    {
+        call->asyncTransport.destroy(op);
+    }
+
+    llmBufFree(&call->errbuf);
+    llmBufFree(&call->bodyBuf);
+    llmBufFree(&call->urlBuf);
+    llmBufSecureFree(&call->authBuf);
+    llmBufFree(&call->respBuf);
+
+    if (call->stream)
+    {
+        llmBufFree(&call->sctx.lineBuf);
+        llmBufFree(&call->sctx.rawBuf);
+        llmSinkFreeServerTools(&call->sctx.sink);
+    }
+
+    llmapiRespFree(call->resp);
+    free(call);
 }
 
 // ==================== Response accessors ====================

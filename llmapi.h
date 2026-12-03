@@ -105,6 +105,45 @@ typedef struct LlmmapiTransport
 // Pass NULL to detach.  Without a transport, every call fails.
 void llmapiSetTransport(LlmmapiCtx* ctx, const LlmmapiTransport* transport);
 
+// ==================== Async transport (optional) ====================
+//
+// An event-loop friendly transport.  `start` must return immediately and
+// invoke onChunk/onDone from the loop that owns the operation.  The library
+// does not know about fds or the loop implementation, so adapters for libuv,
+// asio, epoll, IOCP, etc. all fit the same shape.
+//
+// Contract:
+// - start() must fill *outOp before returning and must not invoke any
+//   callback before it returns (defer completion to the loop).
+// - onDone() is invoked exactly once per operation.
+// - cancel() must eventually lead to onDone().
+// - onChunk/onDone run on the transport's loop thread.
+
+typedef struct LlmmapiAsyncOp LlmmapiAsyncOp;
+
+typedef void (*LlmmapiTransportDoneFn)(void* userdata,
+                                       const LlmmapiHttpResult* result);
+
+typedef struct LlmmapiAsyncTransport
+{
+    int (*start)(void* userdata,
+                 const LlmmapiHttpRequest* request,
+                 LlmmapiWriteFn onChunk,
+                 void* chunkUserdata,
+                 LlmmapiTransportDoneFn onDone,
+                 void* doneUserdata,
+                 LlmmapiAsyncOp** outOp);
+
+    int  (*cancel)(LlmmapiAsyncOp* op);
+    void (*destroy)(LlmmapiAsyncOp* op);
+
+    void* userdata;
+} LlmmapiAsyncTransport;
+
+// Inject the async transport (required by the *Async functions).
+void llmapiSetAsyncTransport(LlmmapiCtx* ctx,
+                             const LlmmapiAsyncTransport* transport);
+
 // ==================== Provider (wire protocol) ====================
 
 typedef enum
@@ -315,6 +354,53 @@ int llmapiChatCompleteStream(LlmmapiCtx* ctx,
 // Token usage captured from the last streaming call.
 void llmapiStreamGetUsage(LlmmapiCtx* ctx,
                           long* total, long* input, long* output);
+
+// ==================== Async completion ====================
+//
+// The request is encoded synchronously before these functions return, so `req`
+// may be freed immediately afterwards.  The call handle remains valid until
+// llmapiCallFree().  `done` is invoked from the transport's loop thread,
+// possibly before the *Async function returns if the transport completes
+// synchronously.
+
+typedef struct LlmmapiCall LlmmapiCall;
+
+typedef void (*LlmmapiCallDoneFn)(LlmmapiCall* call, void* userdata);
+
+LlmmapiCall* llmapiChatCompleteAsync(LlmmapiCtx* ctx,
+                                     const char* baseUrl,
+                                     const char* apiKey,
+                                     const LlmmapiReq* req,
+                                     LlmmapiCallDoneFn done,
+                                     void* userdata);
+
+LlmmapiCall* llmapiChatCompleteStreamAsync(LlmmapiCtx* ctx,
+                                           const char* baseUrl,
+                                           const char* apiKey,
+                                           const LlmmapiReq* req,
+                                           LlmmapiStreamCb onEvent,
+                                           void* eventUserdata,
+                                           LlmmapiCallDoneFn done,
+                                           void* doneUserdata);
+
+// Cancel an in-flight call.  Safe to call from another thread; the transport's
+// cancel hook is invoked and the operation must still complete.
+void llmapiCallCancel(LlmmapiCall* call);
+
+// Error from the async call (empty string on success).
+const char* llmapiCallError(const LlmmapiCall* call);
+
+// Token usage of the async call.
+void llmapiCallGetUsage(const LlmmapiCall* call,
+                        long* input, long* output, long* total);
+
+// Take ownership of the response (non-streaming calls only).  Returns NULL for
+// streaming calls or when no response is available.  Free with
+// llmapiRespFree().
+LlmmapiResp* llmapiCallTakeResponse(LlmmapiCall* call);
+
+// Free an async call.  Call this only after the done callback has fired.
+void llmapiCallFree(LlmmapiCall* call);
 
 // ==================== Raw Request ====================
 
